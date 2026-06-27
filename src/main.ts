@@ -7,7 +7,7 @@ type WeaponName = "rifle" | "shotgun" | "rocket" | "flamethrower" | "chainsaw" |
 type Keys = Record<string, boolean>;
 
 interface Wall {
-  mesh: THREE.Mesh;
+  mesh: THREE.Object3D;
   box: THREE.Box3;
 }
 
@@ -237,7 +237,7 @@ class HorrorFpsGame {
   private readonly sparkPellets: SparkPellet[] = [];
   private readonly firePatches: FirePatch[] = [];
   private readonly flameProjectiles: FlameProjectile[] = [];
-  private readonly spawnPoints = [
+  private readonly forestSpawnPoints = [
     new THREE.Vector3(-58, 0, -52),
     new THREE.Vector3(0, 0, -64),
     new THREE.Vector3(58, 0, -52),
@@ -253,6 +253,30 @@ class HorrorFpsGame {
     new THREE.Vector3(-68, 0, -28),
     new THREE.Vector3(68, 0, 28)
   ];
+  // City spawn points sit on the avenues of the street grid (multiples of 24, the
+  // clear streets), out near the perimeter so enemies stream in down the streets.
+  private readonly citySpawnPoints = [
+    new THREE.Vector3(-48, 0, -48),
+    new THREE.Vector3(0, 0, -48),
+    new THREE.Vector3(48, 0, -48),
+    new THREE.Vector3(48, 0, 0),
+    new THREE.Vector3(48, 0, 48),
+    new THREE.Vector3(0, 0, 48),
+    new THREE.Vector3(-48, 0, 48),
+    new THREE.Vector3(-48, 0, 0),
+    new THREE.Vector3(-24, 0, -48),
+    new THREE.Vector3(24, 0, -48),
+    new THREE.Vector3(24, 0, 48),
+    new THREE.Vector3(-24, 0, 48),
+    new THREE.Vector3(-48, 0, -24),
+    new THREE.Vector3(48, 0, 24)
+  ];
+  private spawnPoints: THREE.Vector3[] = this.forestSpawnPoints;
+  private currentWorld: "forest" | "city" = "forest";
+  // Holds every static environment mesh/light so a whole world can be torn down
+  // at once (see clearWorld). Enemies, projectiles, pickups and the weapon model
+  // are tracked separately and stay parented to the scene.
+  private readonly worldGroup = new THREE.Group();
   private readonly cabins = [
     { x: 14, z: -22, weapon: "shotgun" as const },
     { x: -42, z: -34, weapon: "rocket" as const },
@@ -355,6 +379,7 @@ class HorrorFpsGame {
     this.scene.fog = new THREE.FogExp2(0x161b1d, 0.018);
     this.camera.position.set(0, 1.65, 6);
     this.scene.add(this.camera);
+    this.scene.add(this.worldGroup);
 
     const ambient = new THREE.HemisphereLight(0xd8e0c4, 0x252a24, 0.78);
     this.scene.add(ambient);
@@ -548,13 +573,219 @@ class HorrorFpsGame {
       const y = this.getTerrainHeight(x, z);
       const light = new THREE.PointLight(0xb7d78d, 0.9, 12);
       light.position.set(x, y + 2.7, z);
-      this.scene.add(light);
+      this.addToWorld(light);
     }
 
     this.addPickup("health", -54, 24, 28);
     this.addPickup("ammo", 54, -26, 36);
     this.addPickup("health", 31, 52, 22);
     this.addPickup("ammo", -38, -58, 42);
+  }
+
+  // One-way transition at the start of wave 4: tear down the forest and drop the
+  // player into the city. Wave-4 enemies (spawned just after this in updateWave)
+  // then appear on the city streets via the swapped spawn points and flat terrain.
+  private enterCity() {
+    this.clearEnemies();
+    this.clearParticles();
+    this.clearRockets();
+    this.clearGrenades();
+    this.clearSparkPellets();
+    this.clearFirePatches();
+    this.clearFlameProjectiles();
+
+    this.currentWorld = "city";
+    this.clearWorld();
+    this.scene.background = new THREE.Color(0x10141c);
+    this.scene.fog = new THREE.FogExp2(0x10141c, 0.022);
+    this.buildCityWorld();
+    this.spawnPoints = this.citySpawnPoints;
+
+    this.camera.position.set(0, this.getTerrainHeight(0, 0) + this.playerEyeHeight, 0);
+    this.verticalVelocity = 0;
+    this.grounded = true;
+  }
+
+  // Builds the wave-4 "next world": a flat Manhattan-like grid of building blocks
+  // separated by streets, ringed by tall skyscrapers, with a few abandoned cars.
+  // The ground is flat (getTerrainHeight returns 0 while currentWorld === "city").
+  private buildCityWorld() {
+    const half = this.worldSize / 2;
+
+    // Asphalt ground plane.
+    const asphalt = new THREE.Mesh(
+      new THREE.PlaneGeometry(this.worldSize, this.worldSize),
+      new THREE.MeshStandardMaterial({ map: this.createAsphaltTexture(), color: 0xffffff, roughness: 0.95, metalness: 0.02 })
+    );
+    asphalt.rotation.x = -Math.PI / 2;
+    asphalt.receiveShadow = true;
+    this.addToWorld(asphalt);
+
+    // Window-lit facade materials, varied so the blocks don't look identical.
+    const facadeMaterials = [0x3a4654, 0x434c52, 0x2f3a47].map(
+      (tint) =>
+        new THREE.MeshStandardMaterial({ map: this.createBuildingTexture(tint), color: 0xffffff, roughness: 0.78, metalness: 0.12 })
+    );
+
+    const addBuilding = (cx: number, cz: number, width: number, height: number, depth: number, material: THREE.Material) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), material);
+      mesh.position.set(cx, height / 2, cz);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.addToWorld(mesh);
+      this.walls.push({ mesh, box: new THREE.Box3().setFromObject(mesh) });
+    };
+
+    // Street grid: building blocks centered at ±12/±36/±60 with ~14-wide
+    // footprints, leaving ~10-wide streets along every multiple of 24.
+    const blockCenters = [-60, -36, -12, 12, 36, 60];
+    for (let xi = 0; xi < blockCenters.length; xi += 1) {
+      for (let zi = 0; zi < blockCenters.length; zi += 1) {
+        const cx = blockCenters[xi];
+        const cz = blockCenters[zi];
+        const pseudo = Math.sin(cx * 12.9898 + cz * 78.233) * 43758.5453;
+        const rand = pseudo - Math.floor(pseudo);
+        const height = 9 + rand * 14;
+        const footprint = 13 + ((xi + zi) % 2) * 1.5;
+        addBuilding(cx, cz, footprint, height, footprint, facadeMaterials[(xi + zi) % facadeMaterials.length]);
+      }
+    }
+
+    // Perimeter skyscrapers ringing the grid, plus invisible boundary walls so the
+    // player is reliably contained (the towers themselves leave small gaps).
+    const towerMaterial = facadeMaterials[0];
+    for (let p = -half + 12; p <= half - 12; p += 24) {
+      const towerHeight = 34 + ((Math.abs(p) / 12) % 3) * 9;
+      addBuilding(p, -half + 6, 18, towerHeight, 11, towerMaterial);
+      addBuilding(p, half - 6, 18, towerHeight, 11, towerMaterial);
+      addBuilding(-half + 6, p, 11, towerHeight, 18, towerMaterial);
+      addBuilding(half - 6, p, 11, towerHeight, 18, towerMaterial);
+    }
+    this.addWall(0, 30, -half, this.worldSize, 60, 1, false);
+    this.addWall(0, 30, half, this.worldSize, 60, 1, false);
+    this.addWall(-half, 30, 0, 1, 60, this.worldSize, false);
+    this.addWall(half, 30, 0, 1, 60, this.worldSize, false);
+
+    // A few abandoned cars left on the streets as cover.
+    this.addCar(-24, 12, 0.2);
+    this.addCar(24, -36, Math.PI / 2 + 0.1);
+    this.addCar(0, 36, -0.3);
+    this.addCar(48, 0, Math.PI / 2);
+    this.addCar(-48, -24, 0.05);
+    this.addCar(0, -12, Math.PI);
+
+    // Cold street-lamp glow along the central avenues.
+    for (const [x, z] of [
+      [0, -24],
+      [0, 24],
+      [-24, 0],
+      [24, 0],
+      [0, 0]
+    ] as const) {
+      const light = new THREE.PointLight(0xaec4ff, 0.9, 26);
+      light.position.set(x, 7, z);
+      this.addToWorld(light);
+    }
+
+    // Supplies on the streets (no weapon pickups: the player keeps their weapon).
+    this.addPickup("health", 0, -24, 28);
+    this.addPickup("ammo", 24, 24, 36);
+    this.addPickup("ammo", -24, -48, 36);
+    this.addPickup("health", -48, 48, 28);
+  }
+
+  private addCar(x: number, z: number, rotation: number) {
+    const group = new THREE.Group();
+    const palette = [0x6b2b2b, 0x2b3b6b, 0x4a4a4a, 0x5a5440];
+    const pseudo = Math.abs(Math.sin(x * 91.7 + z * 13.3));
+    const bodyColor = palette[Math.floor(pseudo * palette.length) % palette.length];
+    const bodyMaterial = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.7, metalness: 0.35 });
+    const cabinMaterial = new THREE.MeshStandardMaterial({ color: 0x20242a, roughness: 0.4, metalness: 0.5 });
+    const tireMaterial = new THREE.MeshStandardMaterial({ color: 0x111315, roughness: 0.95, metalness: 0.02 });
+
+    const body = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.7, 4.2), bodyMaterial);
+    body.position.y = 0.75;
+    body.castShadow = true;
+    body.receiveShadow = true;
+    group.add(body);
+
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.7, 2.2), cabinMaterial);
+    cabin.position.set(0, 1.35, -0.2);
+    cabin.castShadow = true;
+    group.add(cabin);
+
+    const wheelGeometry = new THREE.CylinderGeometry(0.42, 0.42, 0.34, 12);
+    for (const [wx, wz] of [
+      [0.95, 1.4],
+      [-0.95, 1.4],
+      [0.95, -1.4],
+      [-0.95, -1.4]
+    ] as const) {
+      const wheel = new THREE.Mesh(wheelGeometry, tireMaterial);
+      wheel.rotation.z = Math.PI / 2;
+      wheel.position.set(wx, 0.42, wz);
+      group.add(wheel);
+    }
+
+    group.position.set(x, 0, z);
+    group.rotation.y = rotation;
+    this.addToWorld(group);
+    this.walls.push({ mesh: group, box: new THREE.Box3().setFromObject(group) });
+  }
+
+  private createAsphaltTexture() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 128;
+    canvas.height = 128;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not create asphalt texture");
+    context.fillStyle = "#222428";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    for (let i = 0; i < 1400; i += 1) {
+      const shade = 24 + Math.floor(Math.random() * 22);
+      context.fillStyle = `rgb(${shade}, ${shade + 2}, ${shade + 4})`;
+      context.fillRect(Math.random() * canvas.width, Math.random() * canvas.height, 1.5, 1.5);
+    }
+    // Dashed lane marking down the middle.
+    context.fillStyle = "#c9c08a";
+    for (let y = 6; y < canvas.height; y += 26) {
+      context.fillRect(canvas.width / 2 - 1.5, y, 3, 12);
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.repeat.set(this.worldSize / 24, this.worldSize / 24);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    return texture;
+  }
+
+  private createBuildingTexture(tint: number) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 128;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not create building texture");
+    const base = new THREE.Color(tint);
+    context.fillStyle = `#${base.getHexString()}`;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const cols = 5;
+    const rows = 11;
+    const cellW = canvas.width / cols;
+    const cellH = canvas.height / rows;
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols; c += 1) {
+        const lit = Math.random() < 0.32;
+        context.fillStyle = lit ? "#ffe6a3" : "#15191f";
+        context.fillRect(c * cellW + cellW * 0.2, r * cellH + cellH * 0.18, cellW * 0.6, cellH * 0.58);
+      }
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    return texture;
   }
 
   private createTerrain() {
@@ -594,7 +825,7 @@ class HorrorFpsGame {
       new THREE.MeshStandardMaterial({ map: grassTexture, color: 0xffffff, roughness: 0.96, metalness: 0.01 })
     );
     terrain.receiveShadow = true;
-    this.scene.add(terrain);
+    this.addToWorld(terrain);
   }
 
   private createGrassTexture() {
@@ -646,7 +877,7 @@ class HorrorFpsGame {
       post.position.set(x, this.getTerrainHeight(x, z) + 1.4, z);
       post.castShadow = true;
       post.receiveShadow = true;
-      this.scene.add(post);
+      this.addToWorld(post);
     };
 
     const addRail = (x: number, z: number, horizontal: boolean, length: number, yOffset: number) => {
@@ -654,7 +885,7 @@ class HorrorFpsGame {
       rail.position.set(x, this.getTerrainHeight(x, z) + 1.55 + yOffset, z);
       rail.castShadow = true;
       rail.receiveShadow = true;
-      this.scene.add(rail);
+      this.addToWorld(rail);
     };
 
     for (let i = -half; i <= half; i += postSpacing) {
@@ -672,6 +903,7 @@ class HorrorFpsGame {
   }
 
   private getTerrainHeight(x: number, z: number) {
+    if (this.currentWorld === "city") return 0;
     if (this.isCabinFootprint(x, z, 0)) {
       const cabin = this.cabins.find((candidate) => this.isInsideCabin(candidate.x, candidate.z, x, z, 0));
       if (cabin) return this.rawTerrainHeight(cabin.x, cabin.z);
@@ -712,7 +944,7 @@ class HorrorFpsGame {
     trunk.position.set(x, y + trunkHeight / 2, z);
     trunk.castShadow = true;
     trunk.receiveShadow = true;
-    this.scene.add(trunk);
+    this.addToWorld(trunk);
 
     const crownMaterial = new THREE.MeshStandardMaterial({ color: 0x2f5b38, roughness: 0.82 });
     for (let layer = 0; layer < 3; layer += 1) {
@@ -723,7 +955,7 @@ class HorrorFpsGame {
       crown.position.set(x, y + trunkHeight + layer * 0.9 * scale, z);
       crown.castShadow = true;
       crown.receiveShadow = true;
-      this.scene.add(crown);
+      this.addToWorld(crown);
     }
 
     this.walls.push({ mesh: trunk, box: new THREE.Box3().setFromObject(trunk) });
@@ -769,7 +1001,7 @@ class HorrorFpsGame {
     group.add(center);
     group.position.set(x, y + 0.02, z);
     group.rotation.y = THREE.MathUtils.randFloat(0, Math.PI * 2);
-    this.scene.add(group);
+    this.addToWorld(group);
   }
 
   private addLargePlant(x: number, z: number, scale: number) {
@@ -815,7 +1047,7 @@ class HorrorFpsGame {
 
     group.position.set(x, y + 0.02, z);
     group.rotation.y = THREE.MathUtils.randFloat(0, Math.PI * 2);
-    this.scene.add(group);
+    this.addToWorld(group);
   }
 
   private addRock(x: number, z: number, scale: number) {
@@ -828,7 +1060,7 @@ class HorrorFpsGame {
     rock.rotation.set(THREE.MathUtils.randFloat(0, 0.3), THREE.MathUtils.randFloat(0, Math.PI), THREE.MathUtils.randFloat(0, 0.25));
     rock.castShadow = true;
     rock.receiveShadow = true;
-    this.scene.add(rock);
+    this.addToWorld(rock);
     this.walls.push({ mesh: rock, box: new THREE.Box3().setFromObject(rock) });
   }
 
@@ -859,7 +1091,7 @@ class HorrorFpsGame {
       mesh.position.set(x + offsetX, y + offsetY, z + offsetZ);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
-      this.scene.add(mesh);
+      this.addToWorld(mesh);
       if (collides) this.walls.push({ mesh, box: new THREE.Box3().setFromObject(mesh) });
       return mesh;
     };
@@ -898,7 +1130,7 @@ class HorrorFpsGame {
 
     const cabinLight = new THREE.PointLight(0xffb15e, 1.2, 11);
     cabinLight.position.set(x, y + 2.1, z - 1.2);
-    this.scene.add(cabinLight);
+    this.addToWorld(cabinLight);
   }
 
   private addCave(x: number, z: number) {
@@ -920,7 +1152,7 @@ class HorrorFpsGame {
       mesh.position.set(x + offsetX, y + offsetY, z + offsetZ);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
-      this.scene.add(mesh);
+      this.addToWorld(mesh);
       if (collides) this.walls.push({ mesh, box: new THREE.Box3().setFromObject(mesh) });
       return mesh;
     };
@@ -978,13 +1210,13 @@ class HorrorFpsGame {
       rock.rotation.set(i * 0.37, i * 1.21, i * 0.19);
       rock.castShadow = true;
       rock.receiveShadow = true;
-      this.scene.add(rock);
+      this.addToWorld(rock);
     }
 
     // Dim, cool interior light so the chamber reads as a cave (not pitch black).
     const caveLight = new THREE.PointLight(0x8fb0c8, 0.7, 12);
     caveLight.position.set(x, y + 2.8, z);
-    this.scene.add(caveLight);
+    this.addToWorld(caveLight);
   }
 
   private addWeaponPickup(weapon: WeaponName, x: number, z: number) {
@@ -1063,13 +1295,40 @@ class HorrorFpsGame {
     this.weaponPickups.push({ mesh: group, weapon, radius: 1.1 });
   }
 
+  // Parent static environment objects here (instead of directly to the scene) so
+  // an entire world can be removed in one pass by clearWorld.
+  private addToWorld(...objects: THREE.Object3D[]) {
+    this.worldGroup.add(...objects);
+  }
+
+  private clearWorld() {
+    for (const child of [...this.worldGroup.children]) {
+      child.traverse((node) => {
+        if (node instanceof THREE.Mesh) {
+          node.geometry.dispose();
+          // Skip shared materials that are reused when a world is rebuilt.
+          for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+            if (material !== this.wallMaterial) material.dispose();
+          }
+        }
+      });
+    }
+    this.worldGroup.clear();
+    this.walls.length = 0;
+
+    for (const pickup of this.pickups) this.scene.remove(pickup.mesh);
+    this.pickups.length = 0;
+    for (const weaponPickup of this.weaponPickups) this.scene.remove(weaponPickup.mesh);
+    this.weaponPickups.length = 0;
+  }
+
   private addWall(x: number, y: number, z: number, width: number, height: number, depth: number, visible = true) {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), this.wallMaterial);
     mesh.position.set(x, y, z);
     mesh.visible = visible;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    this.scene.add(mesh);
+    this.addToWorld(mesh);
     this.walls.push({ mesh, box: new THREE.Box3().setFromObject(mesh) });
   }
 
@@ -1174,6 +1433,15 @@ class HorrorFpsGame {
     this.clearSparkPellets();
     this.clearFirePatches();
     this.clearFlameProjectiles();
+    // If a previous run ended in the city, rebuild the forest for the new run.
+    if (this.currentWorld === "city") {
+      this.clearWorld();
+      this.currentWorld = "forest";
+      this.spawnPoints = this.forestSpawnPoints;
+      this.scene.background = new THREE.Color(0x161b1d);
+      this.scene.fog = new THREE.FogExp2(0x161b1d, 0.018);
+      this.createArena();
+    }
     this.health = 100;
     this.ammo = 48;
     this.magazine = this.maxMagazine;
@@ -1426,6 +1694,7 @@ class HorrorFpsGame {
 
     if ((this.enemies.length === 0 || this.nextWaveQueued) && this.nextWaveAt <= 0) {
       this.wave += 1;
+      if (this.wave === 4 && this.currentWorld === "forest") this.enterCity();
       this.wavePulse = 0.5;
       this.audio.wave();
       const count = Math.min((7 + this.wave * 3) * 2, 72);
