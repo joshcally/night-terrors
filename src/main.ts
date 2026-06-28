@@ -343,6 +343,25 @@ class HorrorFpsGame {
   private verticalVelocity = 0;
   private grounded = true;
 
+  private readonly isMobile = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+
+  // Joystick touch tracking
+  private joyId: number | null = null;
+  private readonly joyOrigin = { x: 0, y: 0 };
+  private readonly joyRadius = 56;
+  private readonly joyDeadzone = 10;
+
+  // Look-drag touch tracking
+  private lookId: number | null = null;
+  private lookLastX = 0;
+  private lookLastY = 0;
+  private readonly touchLookSensitivity = 0.006;
+
+  // Mobile DOM (null on desktop — never created)
+  private mobileControls: HTMLDivElement | null = null;
+  private joystickBase: HTMLDivElement | null = null;
+  private joystickThumb: HTMLDivElement | null = null;
+
   constructor(private readonly root: HTMLElement) {
     this.overlay = document.createElement("div");
     this.healthFill = document.createElement("div");
@@ -359,6 +378,7 @@ class HorrorFpsGame {
     this.setupRenderer();
     this.setupScene();
     this.setupHud();
+    this.setupMobileControls();
     this.bindEvents();
     this.reset();
     this.render();
@@ -460,12 +480,16 @@ class HorrorFpsGame {
 
     this.message.className = "message";
     this.messageTitle.textContent = "Night Terrors";
-    this.messageText.textContent = "Survive the breach. Click to enter the arena.";
+    this.messageText.textContent = this.isMobile
+      ? "Survive the breach. Tap Enter to begin."
+      : "Survive the breach. Click to enter the arena.";
     this.actionButton.className = "primary-button";
     this.actionButton.textContent = "Enter";
     const secondary = document.createElement("button");
     secondary.className = "secondary-button";
-    secondary.textContent = "Controls: WASD move, Space jump, mouse aim, click fire, R reload, Esc pause";
+    secondary.textContent = this.isMobile
+      ? "Left joystick: move  |  Drag right: look  |  Buttons: fire / jump / reload"
+      : "Controls: WASD move, Space jump, mouse aim, click fire, R reload, Esc pause";
     secondary.disabled = true;
     const actions = document.createElement("div");
     actions.className = "message-actions";
@@ -493,6 +517,7 @@ class HorrorFpsGame {
       this.keys[event.code] = false;
     });
     document.addEventListener("pointerlockchange", () => {
+      if (this.isMobile) return;
       if (document.pointerLockElement !== this.renderer.domElement && this.phase === "playing") {
         this.pause();
       }
@@ -500,12 +525,149 @@ class HorrorFpsGame {
     document.addEventListener("mousemove", (event) => this.look(event));
     this.renderer.domElement.addEventListener("click", () => {
       if (this.phase === "playing") {
-        this.shoot();
+        if (!this.isMobile) this.shoot();
       } else {
         this.start();
       }
     });
     this.actionButton.addEventListener("click", () => this.start());
+    if (this.isMobile) this.bindTouchEvents();
+  }
+
+  private setupMobileControls() {
+    if (!this.isMobile) return;
+
+    const controls = document.createElement("div");
+    controls.className = "mobile-controls hidden";
+    this.mobileControls = controls;
+
+    const base = document.createElement("div");
+    base.className = "joystick-base";
+    const thumb = document.createElement("div");
+    thumb.className = "joystick-thumb";
+    base.appendChild(thumb);
+    this.joystickBase = base;
+    this.joystickThumb = thumb;
+    controls.appendChild(base);
+
+    const pauseBtn = document.createElement("button");
+    pauseBtn.className = "mobile-btn mobile-pause-btn";
+    pauseBtn.textContent = "II";
+    bindBtn(pauseBtn, () => { if (this.phase === "playing") this.pause(); });
+    controls.appendChild(pauseBtn);
+
+    const actionGroup = document.createElement("div");
+    actionGroup.className = "mobile-action-group";
+
+    const jumpBtn = document.createElement("button");
+    jumpBtn.className = "mobile-btn mobile-jump-btn";
+    jumpBtn.textContent = "JUMP";
+    bindBtn(jumpBtn, () => this.jump());
+
+    const reloadBtn = document.createElement("button");
+    reloadBtn.className = "mobile-btn mobile-reload-btn";
+    reloadBtn.textContent = "R";
+    bindBtn(reloadBtn, () => this.reload());
+
+    const fireBtn = document.createElement("button");
+    fireBtn.className = "mobile-btn mobile-shoot-btn";
+    fireBtn.textContent = "FIRE";
+    bindBtn(fireBtn, () => { if (this.phase === "playing") this.shoot(); });
+
+    actionGroup.append(jumpBtn, reloadBtn, fireBtn);
+    controls.appendChild(actionGroup);
+
+    this.root.appendChild(controls);
+
+    function bindBtn(el: HTMLElement, action: () => void) {
+      el.addEventListener("touchstart", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        action();
+      }, { passive: false });
+    }
+  }
+
+  private bindTouchEvents() {
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener("touchstart",  (e) => this.onTouchStart(e),  { passive: false });
+    canvas.addEventListener("touchmove",   (e) => this.onTouchMove(e),   { passive: false });
+    canvas.addEventListener("touchend",    (e) => this.onTouchEnd(e),    { passive: false });
+    canvas.addEventListener("touchcancel", (e) => this.onTouchEnd(e),    { passive: false });
+  }
+
+  private onTouchStart(event: TouchEvent) {
+    event.preventDefault();
+    for (const touch of Array.from(event.changedTouches)) {
+      const isLeft = touch.clientX < window.innerWidth / 2;
+      if (isLeft && this.joyId === null) {
+        this.joyId = touch.identifier;
+        this.joyOrigin.x = touch.clientX;
+        this.joyOrigin.y = touch.clientY;
+        if (this.joystickBase) {
+          this.joystickBase.style.left = `${touch.clientX}px`;
+          this.joystickBase.style.top  = `${touch.clientY}px`;
+          this.joystickBase.classList.add("active");
+        }
+        this.keys.ShiftLeft = true;
+      } else if (!isLeft && this.lookId === null) {
+        this.lookId = touch.identifier;
+        this.lookLastX = touch.clientX;
+        this.lookLastY = touch.clientY;
+      }
+    }
+  }
+
+  private onTouchMove(event: TouchEvent) {
+    event.preventDefault();
+    for (const touch of Array.from(event.changedTouches)) {
+      if (touch.identifier === this.joyId) {
+        const dx = touch.clientX - this.joyOrigin.x;
+        const dy = touch.clientY - this.joyOrigin.y;
+        const len = Math.sqrt(dx * dx + dy * dy);
+        if (this.joystickThumb) {
+          const clamped = Math.min(len, this.joyRadius);
+          const nx = len > 0 ? dx / len : 0;
+          const ny = len > 0 ? dy / len : 0;
+          this.joystickThumb.style.transform =
+            `translate(calc(-50% + ${nx * clamped}px), calc(-50% + ${ny * clamped}px))`;
+        }
+        if (len > this.joyDeadzone) {
+          const nx = dx / len;
+          const ny = dy / len;
+          this.keys.KeyW = ny < -0.3;
+          this.keys.KeyS = ny >  0.3;
+          this.keys.KeyA = nx < -0.3;
+          this.keys.KeyD = nx >  0.3;
+        } else {
+          this.keys.KeyW = this.keys.KeyS = this.keys.KeyA = this.keys.KeyD = false;
+        }
+      } else if (touch.identifier === this.lookId && this.phase === "playing") {
+        this.applyLook(
+          (touch.clientX - this.lookLastX) * this.touchLookSensitivity,
+          (touch.clientY - this.lookLastY) * this.touchLookSensitivity
+        );
+        this.lookLastX = touch.clientX;
+        this.lookLastY = touch.clientY;
+      }
+    }
+  }
+
+  private onTouchEnd(event: TouchEvent) {
+    event.preventDefault();
+    for (const touch of Array.from(event.changedTouches)) {
+      if (touch.identifier === this.joyId) {
+        this.joyId = null;
+        this.keys.KeyW = this.keys.KeyS = this.keys.KeyA = this.keys.KeyD = false;
+        this.keys.ShiftLeft = false;
+        this.joystickBase?.classList.remove("active");
+        if (this.joystickThumb) {
+          this.joystickThumb.style.transform = "translate(-50%, -50%)";
+        }
+      } else if (touch.identifier === this.lookId) {
+        this.lookId = null;
+      }
+    }
   }
 
   private createArena() {
@@ -1462,8 +1624,23 @@ class HorrorFpsGame {
     this.grounded = true;
     this.camera.position.set(0, this.getTerrainHeight(0, 6) + this.playerEyeHeight, 6);
     this.phase = "ready";
-    this.setMessage("Night Terrors", "Survive the breach. Click to enter the arena.", "Enter");
+    this.setMessage(
+      "Night Terrors",
+      this.isMobile ? "Survive the breach. Tap Enter to begin." : "Survive the breach. Click to enter the arena.",
+      "Enter"
+    );
     this.updateHud();
+  }
+
+  private clearTouchState() {
+    this.joyId = null;
+    this.lookId = null;
+    this.keys.KeyW = false;
+    this.keys.KeyS = false;
+    this.keys.KeyA = false;
+    this.keys.KeyD = false;
+    this.keys.ShiftLeft = false;
+    this.joystickBase?.classList.remove("active");
   }
 
   private start() {
@@ -1473,18 +1650,30 @@ class HorrorFpsGame {
     }
     this.phase = "playing";
     this.message.classList.add("hidden");
-    void this.renderer.domElement.requestPointerLock();
+    if (this.isMobile) {
+      this.mobileControls?.classList.remove("hidden");
+    } else {
+      void this.renderer.domElement.requestPointerLock();
+    }
   }
 
   private pause() {
     if (this.phase !== "playing") return;
     this.phase = "paused";
-    this.setMessage("Paused", "Click resume to return to the breach.", "Resume");
+    this.clearTouchState();
+    this.mobileControls?.classList.add("hidden");
+    this.setMessage(
+      "Paused",
+      this.isMobile ? "Tap Resume to return to the breach." : "Click resume to return to the breach.",
+      "Resume"
+    );
   }
 
   private die() {
     this.phase = "dead";
-    document.exitPointerLock();
+    this.clearTouchState();
+    this.mobileControls?.classList.add("hidden");
+    if (!this.isMobile) document.exitPointerLock();
     const best = Math.max(Number(localStorage.getItem("nightfall-best") ?? 0), this.score);
     localStorage.setItem("nightfall-best", String(best));
     this.setMessage("You Fell", `Score ${this.score}. Best ${best}. Survived ${this.formatTime(this.survivalTime)}.`, "Restart");
@@ -1497,11 +1686,15 @@ class HorrorFpsGame {
     this.message.classList.remove("hidden");
   }
 
+  private applyLook(dx: number, dy: number) {
+    this.yaw -= dx;
+    this.pitch -= dy;
+    this.pitch = THREE.MathUtils.clamp(this.pitch, -1.35, 1.35);
+  }
+
   private look(event: MouseEvent) {
     if (this.phase !== "playing" || document.pointerLockElement !== this.renderer.domElement) return;
-    this.yaw -= event.movementX * 0.0022;
-    this.pitch -= event.movementY * 0.002;
-    this.pitch = THREE.MathUtils.clamp(this.pitch, -1.35, 1.35);
+    this.applyLook(event.movementX * 0.0022, event.movementY * 0.002);
   }
 
   private update(delta: number) {
