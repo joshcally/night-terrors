@@ -349,3 +349,20 @@ canvas {
   grid-row: 2;
   font-size: 11px;
 }
+
+.stats-overlay {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 4px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b8f0b0;
+  background: rgba(5, 6, 7, 0.6);
+  border: 1px solid rgba(184, 240, 176, 0.25);
+  border-radius: 6px;
+  pointer-events: none;
+}
